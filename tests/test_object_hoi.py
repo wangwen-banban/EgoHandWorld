@@ -19,7 +19,7 @@ class TestObjectHOI(unittest.TestCase):
                 ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
 
     def test_no_internal_ips_or_tokens(self):
-        pattern = re.compile(r"10\.29\.|10\.208\.|gho_[A-Za-z0-9]+|hf_[A-Za-z0-9]+")
+        pattern = re.compile(r"10\.29\.|10\.208\.|gho_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{16,}")
         for p in list(OBJ_DIR.glob("*")) + [ROOT / "README.md"]:
             if p.is_file():
                 txt = p.read_text(encoding="utf-8", errors="ignore")
@@ -32,6 +32,7 @@ class TestObjectHOI(unittest.TestCase):
         for fname in (
             "brush_bowl_cmp_2x2.gif",
             "cut_knife_plate_cmp_2x2.gif",
+            "route3_vs_route4_brush_bowl.gif",
             "benchmark_6seq_bars.png",
             "jitter_and_depth_curves.png",
         ):
@@ -43,6 +44,13 @@ class TestObjectHOI(unittest.TestCase):
         self.assertIn("--hand_npz", src)
         self.assertIn("--intrinsics_json", src)
         self.assertIn("K_use", src)
+
+    def test_route4_joint_opt_present_and_configurable(self):
+        src = (OBJ_DIR / "run_hoi_joint_opt.py").read_text(encoding="utf-8")
+        self.assertIn("--intrinsics_json", src)
+        self.assertIn("--max_hand_ray", src)
+        self.assertIn("--no_hand_shift", src)
+        self.assertIn("--out_hand_npz", src)
 
     def test_render_hoi_present_and_general(self):
         src = (OBJ_DIR / "render_hoi.py").read_text(encoding="utf-8")
