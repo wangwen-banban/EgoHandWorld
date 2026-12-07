@@ -118,27 +118,31 @@ EgoHand's built-in tracker starts tracks at `0.15` confidence and interpolates a
 
 ---
 
-## 3.5 3D Object Reconstruction & Visualization (`feat/object-hoi` Branch)
+## 3.5 3D Object Reconstruction, Contact Refinement & Visualization (`object_hoi/`)
 
-In addition to bimanual hand reconstruction on `main`, **EgoHandWorld** also supports **zero-GT-intrinsics 3D Object 6DoF Tracking & Joint Hand-Object Visualization** on the dedicated [`feat/object-hoi`](https://github.com/wangwen-banban/EgoHandWorld/tree/feat/object-hoi) branch (see [`object_hoi/README.md`](https://github.com/wangwen-banban/EgoHandWorld/blob/feat/object-hoi/object_hoi/README.md)).
+In addition to bimanual hand reconstruction, **EgoHandWorld** also supports **zero-GT-intrinsics 3D Object 6DoF Tracking, Contact-Aware Joint Hand-Object Refinement, and 3D Visualization** under [`object_hoi/`](object_hoi/README.md) (also mirrored on [`feat/object-hoi`](https://github.com/wangwen-banban/EgoHandWorld/tree/feat/object-hoi)).
 
-### Best Pipeline: Route 3 (`FoundationPose`) + `K_vipe` + `EgoHand` vs. Baseline (`Do As I Do`)
+### Best Pipeline: Route 3 (`FoundationPose + K_vipe + EgoHand`) &rarr; Route 4 Joint (`run_hoi_joint_opt.py`)
 
-Evaluated on **TACO** egocentric hand-object manipulation (`brush_bowl`, zero GT intrinsics):
+Evaluated across **all 6 TACO sequences / 12 objects** (zero GT intrinsics, `object_hoi/eval_hoi_bench.py`):
 
-| Method | Intrinsics | **Cam-CD &darr;** | **F@20mm &uarr;** | **Scale Error `\|1-s\|` &darr;** | **3D Jitter &darr;** |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Baseline: Do As I Do (`HaWoR`)** | MoGe (`K_moge`) | 34.8 mm | 28.9% | 18.4% | 19.02 mm |
-| **Baseline: Do As I Do (`EgoHand`)** | MoGe (`K_moge`) | 37.8 mm | 29.5% | 24.1% | 16.73 mm |
-| **Ours: Route 3 + `K_vipe` + `EgoHand`** | **ViPE (`K_vipe`)** | **16.4 mm (-53%)** | **69.6% (+40.7%)** | **10.1%** | **9.30 mm (-51%)** |
+| Method (`n = 12` objects, Zero GT `K`) | **Cam-CD &darr;** | **F@20mm &uarr;** | **`\|1-s\|` &darr;** | **3D Jitter &darr;** | **Hand-Rel CD &darr;** | **Grasp Float (GFD) &darr;** | **Penetration &darr;** | **Contact F1 &uarr;** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Route 3** (`FP + K_vipe + EgoHand`) | 25.27 mm | 51.1% | 6.9% | 10.85 mm | 32.60 mm | 6.62 mm | 5.28 mm | 87.9% |
+| **Route 4 Joint** (`+ Contact/Depth-Order Opt`) | **24.06 mm** | **52.5%** | **6.9%** | **1.96 mm (-82%)** | **26.12 mm (-20%)** | **1.21 mm (-82%)** | **4.72 mm (-11%)** | **93.5% (+5.6%)** |
 
-*(Across the full 6-sequence / 12-object TACO benchmark, **Route 3 + `K_vipe` + `EgoHand`** achieves **24.90 mm Cam-CD**, **51.7% F@20mm**, and **6.9% `|1-s|`** without GT intrinsics — closing ~80% of the gap to GT-calibrated `K_cal` at `21.52 mm`.)*
+On the matched **Do As I Do** baseline subset (`n = 3`: `brush`, `bowl`, `knife`):
+- **Do As I Do (`EgoHand`)**: `Cam-CD 37.58 mm`, `F@20 27.4%`, `|1-s| 22.4%`, `3D Jitter 21.21 mm`, `Rel-CD 70.08 mm`, `GFD 13.92 mm`, `Contact F1 77.1%`
+- **Ours — Route 4 Joint (`+ Contact/Depth-Order Opt`)**: **`Cam-CD 15.67 mm (-58%)`**, **`F@20 71.6%`**, **`|1-s| 9.5%`**, **`3D Jitter 1.95 mm (-91%)`**, **`Rel-CD 38.20 mm (-45%)`**, **`GFD 2.77 mm (-80%)`**, **`Pen 3.17 mm`**, **`Contact F1 92.8%`**
 
-> **Why does *Do As I Do* jitter?** Its main bottleneck is **inaccurate depth ($Z$) prediction**: single-frame `MoGe` underestimates focal length by `15%–20%` (pulling depth $Z$ closer and inflating scale error), and independent per-frame 2D silhouette optimization is weakly constrained along the camera ray, causing severe frame-to-frame $Z$ oscillation (`19.02 mm` jitter). Replacing `K_moge` with **ViPE (`K_vipe`)** and per-frame optimization with **FoundationPose** temporal 6DoF tracking + **EgoHand** occlusion handling cuts both 3D error and jitter by **>50%**.
+> **Why does *Do As I Do* jitter, and how do Route 3 & Route 4 fix it?**
+> 1. *Do As I Do*'s primary bottleneck is **inaccurate depth ($Z$) prediction**: single-frame `MoGe` underestimates focal length by `15%–20%` (pulling depth $Z$ closer and inflating scale error), and per-frame 2D silhouette optimization oscillates along the camera ray (`21.21 mm` jitter).
+> 2. **Route 3** replaces `K_moge` with **ViPE (`K_vipe`)** and per-frame `Fast-SAM3D` with **FoundationPose** temporal 6DoF tracking.
+> 3. **Route 4 Joint (`object_hoi/run_hoi_joint_opt.py`)** locks one global scale (`TSF = 0%`) and adds scene-level **joint hand-object ray alignment + normal-free unsigned contact attraction + watertight hand-normal penetration repulsion + SAM 3 occlusion depth-ordering (`L_ord`) + 2nd-order temporal smoothness**, cutting both 3D jitter and grasp floating distance by **>80%** while simultaneously reducing penetration.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wangwen-banban/EgoHandWorld/feat/object-hoi/assets/brush_bowl_cmp_2x2.gif" width="88%" alt="3D Hand-Object Visualization: GT vs Do As I Do vs Route 3 + K_vipe + EgoHand"/><br/>
-  <sub><b>TACO <code>brush_bowl</code> 3D Hand-Object Visualization</b> — checkout <code>git checkout feat/object-hoi</code> for full object scripts, benchmarks, and visualizations.</sub>
+  <img src="assets/route3_vs_route4_brush_bowl.gif" width="92%" alt="Route 3 vs Route 4 Joint Hand-Object Contact Visualization"/><br/>
+  <sub><b>Route 3 vs. Route 4 Joint (<code>brush_bowl</code>)</b>: Corrects hand-behind-handle occlusion flip (<code>Rel-CD 78.8→31.0 mm</code>, <code>GFD 24.2→0.5 mm</code>, <code>Contact F1 39.6%→97.3%</code>, <code>Jitter 9.96→2.10 mm</code>). See <a href="object_hoi/README.md"><code>object_hoi/README.md</code></a> for full instructions and benchmarks.</sub>
 </p>
 
 ---
@@ -253,8 +257,9 @@ This project builds upon the following open-source works and benchmarks — plea
 - [HaWoR](https://github.com/ThunderVVV/HaWoR) (optional SLAM camera backend & reference pipeline)
 - [FoundationPose](https://github.com/NVlabs/FoundationPose) (`feat/object-hoi` — unified 6DoF object pose estimation & tracking)
 - [SAM 3](https://github.com/facebookresearch/sam3) & [SAM 3D Objects](https://github.com/facebookresearch/sam-3d-objects) (`feat/object-hoi` — automated object segmentation & single-view 3D object mesh reconstruction)
-- [Do As I Do](https://github.com/do-as-i-do/do-as-i-do) (`feat/object-hoi` — reference HOI reconstruction pipeline & baseline)
-- [TACO Dataset](https://taco2024.github.io/) (`feat/object-hoi` — egocentric bimanual hand-object manipulation benchmark)
+- [Do As I Do](https://github.com/do-as-i-do/do-as-i-do) (`object_hoi/` — reference HOI reconstruction pipeline & baseline)
+- [EgoMatrix](https://spikew726.github.io/EgoMatrix/) (`arXiv:2610.18822`) & [OmniHOI](https://hydrofoooil.github.io/OmniHOI/) (`arXiv:2610.10855`) (`object_hoi/run_hoi_joint_opt.py` — conceptual inspiration for ray alignment, occlusion depth-ordering, and contact/penetration refinement; implemented independently in PyTorch)
+- [TACO Dataset](https://taco2024.github.io/) (`object_hoi/` — egocentric bimanual hand-object manipulation benchmark)
 
 ---
 
