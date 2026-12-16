@@ -73,6 +73,9 @@ object_hoi/
 ├── moge2_depth.py              # Optional ViPE MoGe-2 inference and hand calibration
 ├── sam3_candidates.py          # Per-video SAM 3 image proposals
 ├── recover_object.py           # Optional hand-guided instance recovery
+├── refine_contact.py           # Optional fixed-hand contact refinement
+├── contact_visual.py           # Depth, silhouette and retry constraints
+├── contact_solver.py           # Sparse temporal translation solver
 ├── depth_raster.py             # CPU object Z buffer
 ├── taco166_prompts.json        # Text prompts used for instance recovery
 ├── taco166.json                # Video IDs and object keys for the paired comparison
@@ -276,6 +279,52 @@ The three recovery rows share the distance trigger and 3D checks. The center con
 Here pp denotes percentage points. All 40 corrected tracks had higher estimated penetration. Their previous positions had almost no contact, which also suppressed the penetration proxy. The nearest-hand-normal test is sensitive to local geometry. Inspect the original video before accepting a correction, especially when the object is intentionally away from both hands.
 
 The release check regenerated calibrated depths for flagged tracks and replayed the public recovery command with the original SAM 3 proposals. All 51,776 object-frame translations matched the scored trajectories. New SAM 3 runs can vary with model weights, numeric precision and software versions. Only code and text manifests are included. To run CPU tests from the repository root, use `python -m unittest discover -s tests -v`.
+
+## Fixed-hand contact refinement
+
+This optional pass starts from the output of [hand-guided instance recovery](#hand-guided-instance-recovery), including its decision to leave a track unchanged. Keep the original masks, object mesh, RGB frames, camera-space hand NPZ, ViPE matrix, SAM 3 candidate cache and raw MoGe-2 depth folder. In the same environment as recovery, set `DAID_SCRIPTS` and install a working trimesh ray backend. Use a fresh destination for each object.
+
+```bash
+python object_hoi/refine_contact.py --work_dir "$WORK" --obj "$OBJ" \
+  --in_json "$WORK/tracking_$OBJ/moge2_recovered.json" \
+  --out_json "$WORK/tracking_$OBJ/contact_f.json" \
+  --hand_npz "$HANDS" --intrinsics_txt "$K" \
+  --candidates "$WORK/candidates.npz" --moge2_dir "$WORK/moge2" \
+  --retry_candidates
+```
+
+Omit `--retry_candidates` for **C2**, the contact and visual refinement alone. **F** enables an additional candidate search before C2. Check `translation_scale_optimization.contact_refinement` for the variant, recovery input hash, previous scale and any additional translation in camera metres. Pass the same hand file to the renderer and evaluator. Keep the recovery inputs to compare results. A second pass over the refined output is rejected.
+
+### Method
+
+We adapted the separation of collision repulsion and contact attraction discussed in [Open-CHOIR](https://hxwork.github.io/collections/2026_CHOIR/index.html) and its [contact module](https://github.com/hxwork/CHOIR/blob/dda0d727603a6fcc75b9a6a059a801eacfbd7a91/stage3_temporal_optimization/diffusion-vas/choir_stage3/geometry/contact_constraint.py). Our solver uses fixed hand observations, area-weighted hand normals, nearest surface samples and a short temporal history. It has no learned hand correction, hand optimization or persistent barycentric face cache. All results here are from our TACO pipeline.
+
+1. **Optional retry.** For previously unchanged tracks with a lower-quartile surface gap above 70 mm, rank candidate masks using both their 2D relationship to the hands and their calibrated 3D support. Require multiple consistent offsets or strong support for a particularly distant object. Check that the new location brings the object closer to a hand and keeps the vertices in front of the camera. Four tracks in three videos were changed by this additional gate.
+2. **Image anchors.** On regular tracks, compare the projected extent and depth of the mesh to the original masks at 13 frames. On recovered tracks, use the previously accepted SAM 3 frames and bound the extra visual translation to 25 mm. Estimate a single scale per object and preserve its center during rescaling. For additional retries use the new location directly because the previous masks can represent a different instance.
+3. **Object-only solve.** Smooth the rotation matrices and project back to proper rotations. Recompute object-to-hand correspondences over six translation updates. Use a unilateral penalty on interior samples, and attract only nearby exterior samples with contact evidence. A temporal prior suppresses isolated gaps and second differences. Frames without valid hand observations contribute no contact terms. All settings are in [the contact solver](contact_solver.py) and [visual constraints](contact_visual.py).
+
+### TACO comparison
+
+All columns use the same 166 complete videos and 332 object tracks. Average the two objects within each video, then weight videos equally. The baseline is the [previous recovery commit](https://github.com/wangwen-banban/EgoHandWorld/commit/d22813ecc7e15464094ca4d1775aa5c0e646f252). The earlier DAID translation-only and depth comparisons are above. We developed the settings on 15 clips, ran C2 on the other 151 and explored the additional retry using the same dataset. The original 89 upstream failures remain excluded. This comparison does not establish performance on unseen data.
+
+| Metric | Recovery | C2 | F | F − recovery |
+| --- | ---: | ---: | ---: | ---: |
+| Camera-space CD (mm ↓) | 102.215 | 101.616 | 97.506 | −4.709 |
+| Absolute center Z error (mm ↓) | 101.073 | 100.471 | 98.316 | −2.757 |
+| F-score at 20 mm (% ↑) | 26.918 | 26.939 | 26.942 | +0.024 |
+| Scale error (% ↓) | 13.087 | 11.899 | 11.891 | −1.196 |
+| Translation second difference (mm/frame² ↓) | 2.937 | 1.539 | 1.540 | −1.397 |
+| Rotation change (degrees/frame) | 3.475 | 2.155 | 2.155 | −1.321 |
+| Wrist-relative CD (mm ↓) | 76.650 | 76.948 | 73.214 | −3.436 |
+| Contact-frame gap (mm ↓) | 19.907 | 19.605 | 16.696 | −3.211 |
+| Penetration proxy (mm ↓) | 4.890 | 4.078 | 4.115 | −0.775 |
+| Contact F1 (% ↑) | 84.346 | 85.037 | 85.668 | +1.323 |
+
+Differences use unrounded values. Percentage changes are in percentage points. Wrist error (108.85 mm), similarity-aligned shape CD (5.58 mm) and within-track scale variation (approximately zero) were unchanged by design. Less rotational motion does not guarantee better orientation accuracy.
+
+**Trade-offs.** F reduced the penetration proxy on 155 videos and increased it on 11. The paired 95% bootstrap interval for the mean change was [−0.896, −0.652] mm (5,000 video resamples). Contact F1 improved on 63, tied on 6 and declined on 97, despite a higher mean. Most of the mean camera-space gain came from three retry videos. The plate in `20230930_067` worsened from 79.37 to 156.24 mm versus C2. Use C2 to avoid extra reassociation when object identity is already established. Intervals for F@20 and wrist-relative CD included zero. These intervals describe the sample without correcting for model selection or multiple comparisons.
+
+Release verification used the recorded mask candidates and calibrated depth maps from the study. Replaying all 332 tracks reproduced the evaluated pose and scale layouts. Two videos were also replayed from raw MoGe-2 depth. Run `python -m unittest discover -s tests -v` from the repository root for the CPU tests.
 
 ## 5. Acknowledgements
 

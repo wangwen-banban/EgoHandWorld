@@ -131,6 +131,8 @@ The [paired depth experiment](object_hoi/README.md#paired-taco-depth-experiment)
 
 [Hand-guided instance recovery](object_hoi/README.md#hand-guided-instance-recovery) is an optional step after Route 4. It uses three SAM 3 frames and calibrated depth to reposition objects that remain far from both hands. On the same 166 TACO videos, mean Cam-CD fell from 161.81 to 102.22 mm. The method changed 40 of 332 tracks. Estimated penetration increased from 4.28 to 4.89 mm. This sample informed the recovery rule.
 
+[Fixed-hand contact refinement](object_hoi/README.md#fixed-hand-contact-refinement) is available after instance recovery. On the same 166 TACO videos, variant F reduced the mean penetration proxy from 4.89 to 4.12 mm and mean camera-space CD from 102.22 to 97.51 mm. The optional extra candidate search affected only four tracks. See the paired results and individual regressions before choosing between C2 and F.
+
 See the [object workflow and evaluation notes](object_hoi/README.md). The earlier joint optimizer moved hand vertices and joints. Its reported scores and the archived joint GIF apply only to that experiment.
 
 ---
