@@ -18,7 +18,7 @@
 - **Zero-GT-Intrinsics Metric Camera Tracking**: Uses **NVIDIA ViPE** (`pose_only`) by default to jointly estimate camera focal length (`0.4%–2.6%` error on EgoDex) and metric camera trajectory (`R_c2w, t_c2w`) without depending on hand masks.
 - **High-Accuracy 3D Hand Reconstruction**: Pairs ViPE with **NVIDIA EgoHand** (per-frame SOMA-Hand in camera coordinates), reducing world-aligned joint error (**WA-MPJPE**) to **17.7 mm** on EgoDex — **35% lower than HaWoR (CVPR 2025)** and **70% lower than StableHand**, even without GT intrinsics.
 - **Zero False Positives on Hand-Free Videos**: Re-verifies every EgoHand tracked box with raw RT-DETR detection confidence (`score_thr / max_gap / min_frames`), completely eliminating hallucinated hands (`150/150 → 0/0` on outdoor hand-free clips).
-- **3D Hand-Object Interaction (HOI) & Object Visualization** ([`feat/object-hoi`](https://github.com/wangwen-banban/EgoHandWorld/tree/feat/object-hoi)): Extends the pipeline to 6DoF object tracking & joint hand-object 3D visualization (**Route 3 `FoundationPose` + `K_vipe` + `EgoHand`**), cutting 3D Chamfer error by **53%** and 3D jitter by **51%** vs. *Do As I Do*.
+- **3D Hand-Object Interaction (HOI) & Object Visualization**: [Route 3 and Route 4](object_hoi/README.md) track and refine objects against the same fixed EgoHandWorld hand meshes.
 - **Modular & Resumable Engineering**: 4 decoupled subprocess stages with isolated Python environments, `manifest.json` checkpointing, multi-GPU batch scheduling, and an interactive **Web 2D/3D Visualizer**.
 
 ---
@@ -120,30 +120,16 @@ EgoHand's built-in tracker starts tracks at `0.15` confidence and interpolates a
 
 ## 3.5 3D Object Reconstruction, Contact Refinement & Visualization (`object_hoi/`)
 
-In addition to bimanual hand reconstruction, **EgoHandWorld** also supports **zero-GT-intrinsics 3D Object 6DoF Tracking, Contact-Aware Joint Hand-Object Refinement, and 3D Visualization** under [`object_hoi/`](object_hoi/README.md) (also mirrored on [`feat/object-hoi`](https://github.com/wangwen-banban/EgoHandWorld/tree/feat/object-hoi)).
+**The hand trajectory is an input to both stages.** Use one EgoHandWorld mesh archive throughout tracking, refinement, rendering and evaluation.
 
-### Best Pipeline: Route 3 (`FoundationPose + K_vipe + EgoHand`) &rarr; Route 4 Joint (`run_hoi_joint_opt.py`)
+1. **Route 3** estimates an object's metric pose using FoundationPose, ViPE intrinsics and a SAM 3D mesh.
+2. **Route 4** adjusts only that object's per-frame rotation and translation and a single scale shared across frames. Hand geometry provides contact, penetration and occlusion cues. The optimizer has no hand parameters.
+3. Pass the original hand NPZ to the renderer and evaluator. New Route 4 layouts record its SHA-256 so that pairing them with a different archive fails visibly.
 
-Evaluated across **all 6 TACO sequences / 12 objects** (zero GT intrinsics, `object_hoi/eval_hoi_bench.py`):
+<!-- paired-166 -->
+The [paired depth experiment](object_hoi/README.md#paired-taco-depth-experiment) compares 166 videos with complete object tracks. With the same ViPE intrinsics and fixed EgoHandWorld hands, changing from MoGe v1 to MoGe-2 with right-hand scale calibration changed mean Route 4 camera-space Chamfer distance from 224.51 to 161.81 mm. This sample includes 15 model-selection videos.
 
-| Method (`n = 12` objects, Zero GT `K`) | **Cam-CD &darr;** | **F@20mm &uarr;** | **`\|1-s\|` &darr;** | **3D Jitter &darr;** | **Hand-Rel CD &darr;** | **Grasp Float (GFD) &darr;** | **Penetration &darr;** | **Contact F1 &uarr;** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Route 3** (`FP + K_vipe + EgoHand`) | 25.27 mm | 51.1% | 6.9% | 10.85 mm | 32.60 mm | 6.62 mm | 5.28 mm | 87.9% |
-| **Route 4 Joint** (`+ Contact/Depth-Order Opt`) | **24.06 mm** | **52.5%** | **6.9%** | **1.96 mm (-82%)** | **26.12 mm (-20%)** | **1.21 mm (-82%)** | **4.72 mm (-11%)** | **93.5% (+5.6%)** |
-
-On the matched **Do As I Do** baseline subset (`n = 3`: `brush`, `bowl`, `knife`):
-- **Do As I Do (`EgoHand`)**: `Cam-CD 37.58 mm`, `F@20 27.4%`, `|1-s| 22.4%`, `3D Jitter 21.21 mm`, `Rel-CD 70.08 mm`, `GFD 13.92 mm`, `Contact F1 77.1%`
-- **Ours — Route 4 Joint (`+ Contact/Depth-Order Opt`)**: **`Cam-CD 15.67 mm (-58%)`**, **`F@20 71.6%`**, **`|1-s| 9.5%`**, **`3D Jitter 1.95 mm (-91%)`**, **`Rel-CD 38.20 mm (-45%)`**, **`GFD 2.77 mm (-80%)`**, **`Pen 3.17 mm`**, **`Contact F1 92.8%`**
-
-> **Why does *Do As I Do* jitter, and how do Route 3 & Route 4 fix it?**
-> 1. *Do As I Do*'s primary bottleneck is **inaccurate depth ($Z$) prediction**: single-frame `MoGe` underestimates focal length by `15%–20%` (pulling depth $Z$ closer and inflating scale error), and per-frame 2D silhouette optimization oscillates along the camera ray (`21.21 mm` jitter).
-> 2. **Route 3** replaces `K_moge` with **ViPE (`K_vipe`)** and per-frame `Fast-SAM3D` with **FoundationPose** temporal 6DoF tracking.
-> 3. **Route 4 Joint (`object_hoi/run_hoi_joint_opt.py`)** locks one global scale (`TSF = 0%`) and adds scene-level **joint hand-object ray alignment + normal-free unsigned contact attraction + watertight hand-normal penetration repulsion + SAM 3 occlusion depth-ordering (`L_ord`) + 2nd-order temporal smoothness**, cutting both 3D jitter and grasp floating distance by **>80%** while simultaneously reducing penetration.
-
-<p align="center">
-  <img src="assets/route3_vs_route4_brush_bowl.gif" width="92%" alt="Route 3 vs Route 4 Joint Hand-Object Contact Visualization"/><br/>
-  <sub><b>Route 3 vs. Route 4 Joint (<code>brush_bowl</code>)</b>: Corrects hand-behind-handle occlusion flip (<code>Rel-CD 78.8→31.0 mm</code>, <code>GFD 24.2→0.5 mm</code>, <code>Contact F1 39.6%→97.3%</code>, <code>Jitter 9.96→2.10 mm</code>). See <a href="object_hoi/README.md"><code>object_hoi/README.md</code></a> for full instructions and benchmarks.</sub>
-</p>
+See the [object workflow and evaluation notes](object_hoi/README.md). The earlier joint optimizer moved hand vertices and joints. Its reported scores and the archived joint GIF apply only to that experiment.
 
 ---
 

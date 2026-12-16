@@ -1,5 +1,6 @@
 """EgoHOI-Bench Evaluator: M1 (Scale & Flicker) + M2 (6DoF & Jitter) + M3 (Hand-Centric Contact Physics)."""
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -9,6 +10,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation as Rot
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fixed_hands import check_hand_input, hand_digest
 from eval_taco_obj import TACO_BASE, load_taco_gt_hands, chamfer_and_fscore, icp_align
 
 SEQS = [
@@ -22,10 +24,10 @@ SEQS = [
 
 
 def hand_centric_contact(hand_verts: np.ndarray, hand_faces: np.ndarray, obj_pts: np.ndarray):
-    """Immune to non-watertight/flipped object normals!
+    """Approximate contact using sampled object points and local hand normals.
     Returns (min_unsigned_dist_m, max_pen_inside_hand_m).
     """
-    # 1. Exact unsigned min distance between hand and object
+    # 1. Minimum distance between hand vertices and the sampled object points.
     tree_o = cKDTree(obj_pts)
     d_h2o, _ = tree_o.query(hand_verts, k=1)
     min_dist = float(d_h2o.min())
@@ -56,11 +58,11 @@ def eval_one_object(seq_taco, gt_obj_name, pred_mesh_path, pred_layout_json, han
         layout = json.load(f)
     opt_scale = layout.get("translation_scale_optimization", {}).get("mesh_scale", None)
 
-    rng = np.random.get_state()
-    np.random.seed(42)
-    pts_gt, _ = trimesh.sample.sample_surface(gt_mesh, 2048)
-    pts_pred_raw, _ = trimesh.sample.sample_surface(pred_mesh, 2048)
-    np.random.set_state(rng)
+    check_hand_input(layout, hand_npz_path)
+    # Trimesh can use its own generator. Seed each mesh explicitly so both
+    # methods see the same GT points, independent of evaluation order.
+    pts_gt, _ = trimesh.sample.sample_surface(gt_mesh, 2048, seed=42)
+    pts_pred_raw, _ = trimesh.sample.sample_surface(pred_mesh, 2048, seed=43)
 
     frames_pred = {}
     scales = []
@@ -89,7 +91,8 @@ def eval_one_object(seq_taco, gt_obj_name, pred_mesh_path, pred_layout_json, han
 
     _, sim3_cd_mm = icp_align(pts_pred_raw * s_mean, pts_gt, with_scale=True)
 
-    hand_pred = np.load(hand_npz_path)
+    with np.load(hand_npz_path) as archive:
+        hand_pred = dict(archive)
 
     hand_side_dists = {"left": [], "right": []}
     cam_cds, f20s, abs_dzs, ts_pred, Rs_pred = [], [], [], [], []
@@ -162,6 +165,10 @@ def eval_one_object(seq_taco, gt_obj_name, pred_mesh_path, pred_layout_json, han
 
     return {
         "n_frames": len(valid_frames),
+        "hand_sha256": hand_digest(hand_npz_path),
+        "gt_contact_sha256": hashlib.sha256(
+            np.asarray(valid_frames, dtype="<i8").tobytes() + gt_contact.tobytes()
+        ).hexdigest(),
         "sim3_cd": float(sim3_cd_mm),
         "scale_err": float(scale_err_pct),
         "tsf_std": tsf_std,
@@ -183,24 +190,29 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--layout_name", required=True)
     ap.add_argument("--hand_name", default="egohand_vipe/all_hand_meshes_egohand_vipe.npz")
-    ap.add_argument("--work_base", default=os.environ.get("TACO_WORK_BASE", "/data/wenwang/HandReconstruction/work/daid_taco"))
+    ap.add_argument("--work_base", default=os.environ.get("TACO_WORK_BASE", "work/daid_taco"))
+    ap.add_argument("--manifest", help="Optional list of [name, directory, TACO path, [[object, GT key], ...]]")
     ap.add_argument("--out_json", required=True)
     args = ap.parse_args()
 
     work_base = args.work_base
     rows = []
-    for short, sdir, seq_taco, objs in SEQS:
-        E, gt_hands = load_taco_gt_hands(seq_taco)
+    sequences = SEQS
+    if args.manifest:
+        with open(args.manifest) as f:
+            sequences = json.load(f)
+    for short, sdir, seq_taco, objs in sequences:
+        gt_hands = None
         wdir = f"{work_base}/{sdir}"
         for obj_name, gt_key in objs:
             lpath = f"{wdir}/tracking_{obj_name}/{args.layout_name}"
             mpath = f"{wdir}/ref_obj_masks_000000/{obj_name}/{obj_name}.obj"
             hpath = f"{wdir}/{args.hand_name}"
-            if not os.path.exists(hpath):
-                hpath = f"{wdir}/egohand_vipe/all_hand_meshes_egohand_vipe.npz"
             if not os.path.exists(lpath):
                 print(f"[SKIP] {short}/{obj_name}: missing {lpath}")
                 continue
+            if gt_hands is None:
+                E, gt_hands = load_taco_gt_hands(seq_taco)
             m = eval_one_object(seq_taco, gt_key, mpath, lpath, hpath, gt_hands, E)
             m.update({"seq": short, "obj": obj_name, "gt_key": gt_key})
             rows.append(m)
@@ -208,6 +220,9 @@ def main():
                 f"{short:18s} {obj_name:7s} | CamCD={m['cam_cd']:5.1f} F20={m['f20']:5.1f}% |1-s|={m['scale_err']:4.1f}% "
                 f"|dZ|={m['abs_dz']:4.1f} Jit={m['jitter']:5.2f} dR={m['dr']:4.2f} | RelCD={m['rel_cd']:5.1f} GFD={m['gfd']:5.1f} Pen={m['pen']:4.1f} CF1={m['contact_f1']:5.1f}% HW={m['hand_wrist_err']:5.1f}"
             )
+
+    if not rows:
+        ap.error("No object layouts found for this benchmark")
 
     def avg(k):
         xs = [r[k] for r in rows if np.isfinite(r[k])]

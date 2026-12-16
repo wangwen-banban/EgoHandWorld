@@ -1,20 +1,21 @@
-"""Route 4 (Joint Scene HOI-Contact-Opt): EgoMatrix + OmniHOI Joint Hand-Object Refinement.
+"""Route 4: refine Route 3 objects against fixed EgoHandWorld meshes.
 
-Key principles:
-  1. Single Global Scale Lock per object (TSF = 0%): eliminates scale flickering.
-  2. Joint Object + Hand Ray Alignment (EgoMatrix Stage 3): keeps objects anchored to ViPE+FoundationPose
-     metric camera depth while sliding EgoHand along its camera ray (preserving 100% of 2D projection and
-     local finger articulation) to resolve monocular hand depth bias and close grasp floating gaps.
-  3. Normal-Free Unsigned Contact Attraction (OmniHOI log-bounded) + Watertight Hand-Normal Penetration
-     Repulsion (immune to non-watertight/concave SAM 3D object meshes).
-  4. OmniHOI Occlusion-Aware Depth Ordering using SAM 3 object mask vs EgoHand projection.
-  5. Adaptive Temporal Smoothness (2nd-order acceleration + SO(3) rotation smoothness).
+Each object has one scale and per-frame translation and rotation corrections.
+Hand positions, topology, validity and articulation are read-only observations.
+The historical CLI filename is retained for existing pipeline scripts.
 """
 import argparse
-import glob
 import json
 import os
+import shutil
 import sys
+import warnings
+from pathlib import Path
+
+if __package__:
+    from .fixed_hands import check_hand_input, hand_digest
+else:
+    from fixed_hands import check_hand_input, hand_digest
 
 for _i, _a in enumerate(sys.argv):
     if _a == "--gpu" and _i + 1 < len(sys.argv):
@@ -31,7 +32,7 @@ from scipy.spatial.transform import Rotation as Rot
 
 
 def load_K(work_dir: str, intrinsics_json: str = "", intrinsics_txt: str = "") -> np.ndarray:
-    if intrinsics_json and os.path.exists(intrinsics_json):
+    if intrinsics_json:
         with open(intrinsics_json) as f:
             kd = json.load(f)
         if "K" in kd:
@@ -40,7 +41,7 @@ def load_K(work_dir: str, intrinsics_json: str = "", intrinsics_txt: str = "") -
             [[float(kd["fx"]), 0.0, float(kd["cx"])], [0.0, float(kd["fy"]), float(kd["cy"])], [0.0, 0.0, 1.0]],
             dtype=np.float32,
         )
-    if intrinsics_txt and os.path.exists(intrinsics_txt):
+    if intrinsics_txt:
         return np.loadtxt(intrinsics_txt).astype(np.float32)
     return np.load(os.path.join(work_dir, "all_frames", "000000_intrinsics.npy")).astype(np.float32)
 
@@ -65,7 +66,7 @@ def rodrigues_batch(w: torch.Tensor) -> torch.Tensor:
 
 
 def compute_hand_normals_batch(verts_np: np.ndarray, faces_np: np.ndarray, valid_np: np.ndarray, sub_ids: np.ndarray):
-    """Precompute outward vertex normals on EgoHand SOMA mesh (invariant under pure translation!)."""
+    """Precompute normals on the fixed hand surface for valid frames."""
     T = len(verts_np)
     nrms = np.zeros((T, len(sub_ids), 3), dtype=np.float32)
     for t in range(T):
@@ -109,12 +110,12 @@ def detect_contact_and_occlusion_2d(
         z = np.maximum(vs[:, 2], 1e-4)
         u = np.round(fx * vs[:, 0] / z + cx).astype(np.int32)
         v = np.round(fy * vs[:, 1] / z + cy).astype(np.int32)
-        in_img = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+        in_img = (vs[:, 2] > 0) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
 
         in_dil = np.zeros(len(vs), dtype=bool)
         in_dil[in_img] = m_dil[v[in_img], u[in_img]] > 0
 
-        # Check 2D proximity AND generous 3D distance (< 180mm to tolerate monocular hand depth bias!)
+        # Gate candidates by image overlap and a loose 3D distance bound.
         obj_cam = (obj_pts_can[::4] * s0) @ R_init[t].T + t_init[t]
         d3 = np.linalg.norm(vs[:, None, :] - obj_cam[None, :, :], axis=-1).min()
         if in_dil.sum() >= 5 and d3 < 0.18:
@@ -137,80 +138,121 @@ def detect_contact_and_occlusion_2d(
             c_filt = c_raw
     else:
         c_filt = c_raw
-    return c_filt, front_idx, behind_idx
+    # Temporal closing can bridge gaps where a hand was never detected.
+    return c_filt & hand_valid, front_idx, behind_idx
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Route 4: Joint Scene-Level EgoMatrix + OmniHOI Refinement")
+def load_fixed_hands(path, T, device):
+    """Keep only constants needed by the object losses. Joints never enter the graph."""
+    hands = {}
+    with np.load(path) as archive:
+        for side in ("left", "right"):
+            if f"{side}_vertices" not in archive:
+                continue
+            vertices = archive[f"{side}_vertices"]
+            valid = archive[f"{side}_valid"].astype(bool)
+            faces = archive[f"{side}_faces"]
+            if len(vertices) != T or valid.shape != (T,):
+                raise ValueError(f"{side} hand and RGB frame counts must match ({T})")
+            if not np.isfinite(vertices[valid]).all():
+                raise ValueError(f"{side} hand has non-finite vertices in a valid frame")
+            ids = np.arange(0, vertices.shape[1], 4)
+            normals = compute_hand_normals_batch(vertices, faces, valid, ids)
+            points = vertices[:, ids].astype(np.float32)
+            hands[side] = {
+                "verts_sub": torch.tensor(points, device=device),
+                "nrms_sub": torch.tensor(normals, device=device),
+                "verts_sub_np": points,
+                "valid_np": valid,
+            }
+    if not hands:
+        raise ValueError("Expected EgoHandWorld mesh NPZ with left or right vertices")
+    return hands
+
+
+def order_weights(indices, contacts, vertex_count, device):
+    """Average each nonempty frame separately before pooling order evidence."""
+    weights = np.zeros((len(contacts), vertex_count), dtype=np.float32)
+    for row, frame in enumerate(contacts):
+        ids = indices[frame]
+        if len(ids):
+            weights[row, ids] = 1.0 / len(ids)
+    return torch.as_tensor(weights, device=device)
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description="Route 4: object-only refinement with fixed EgoHandWorld hands")
     ap.add_argument("--work_dir", required=True)
     ap.add_argument("--obj", action="append", required=True, help="Object name (repeatable)")
     ap.add_argument("--in_json", action="append", required=True, help="Input Route 3 layout JSON (matches --obj)")
     ap.add_argument("--out_json", action="append", required=True, help="Output Route 4 layout JSON (matches --obj)")
     ap.add_argument("--hand_npz", required=True, help="Input EgoHand NPZ")
-    ap.add_argument("--out_hand_npz", required=True, help="Output refined EgoHand NPZ")
+    ap.add_argument("--out_hand_npz", help="Legacy compatibility: byte-for-byte copy of --hand_npz")
     ap.add_argument("--intrinsics_json", default="")
     ap.add_argument("--intrinsics_txt", default="")
     ap.add_argument("--gpu", default="0")
     ap.add_argument("--iters", type=int, default=180)
-    ap.add_argument("--max_hand_ray", type=float, default=0.25, help="Max |log(lambda_hand)| along camera ray (e.g. 0.08 for conservative shift)")
-    ap.add_argument("--no_hand_shift", action="store_true", help="Freeze hand poses and optimize objects only")
-    args = ap.parse_args()
+    ap.add_argument("--no_hand_shift", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--max_hand_ray", type=float, help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    if args.max_hand_ray is not None:
+        warnings.warn("--max_hand_ray is ignored. Route 4 always keeps the input hands fixed.")
+    if not len(args.obj) == len(args.in_json) == len(args.out_json):
+        ap.error("Provide one --in_json and --out_json for each --obj")
+    if args.iters <= 0:
+        ap.error("--iters must be positive")
 
-    assert len(args.obj) == len(args.in_json) == len(args.out_json)
+    # A mistaken output path must never overwrite the hand archive or Route 3.
+    inputs = [Path(path).resolve() for path in [args.hand_npz, *args.in_json]]
+    outputs = [Path(path).resolve() for path in args.out_json]
+    if args.out_hand_npz:
+        dest = Path(args.out_hand_npz).resolve()
+        if dest == inputs[0] or (dest.exists() and dest.samefile(inputs[0])):
+            args.out_hand_npz = None
+        else:
+            outputs.append(dest)
+    for i, path in enumerate(outputs):
+        for other in inputs + outputs[:i]:
+            if path == other or (path.exists() and other.exists() and path.samefile(other)):
+                ap.error(f"Output overlaps another input or output: {path}")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     wdir = args.work_dir
-
-    frame_files = sorted(glob.glob(os.path.join(wdir, "all_frames", "[0-9][0-9][0-9][0-9][0-9][0-9].png")))
-    T = len(frame_files)
-    H, W = np.array(Image.open(frame_files[0])).shape[:2]
+    frames = sorted(Path(wdir, "all_frames").glob("[0-9][0-9][0-9][0-9][0-9][0-9].png"))
+    T = len(frames)
+    if not T or any(int(path.stem) != i for i, path in enumerate(frames)):
+        raise ValueError("Expected contiguous RGB frames starting at 000000.png")
+    with Image.open(frames[0]) as image:
+        W, H = image.size
     K_np = load_K(wdir, args.intrinsics_json, args.intrinsics_txt)
     K_t = torch.tensor(K_np, device=device)
-
-    # Load hands
-    hand_raw = dict(np.load(args.hand_npz))
-    sub_step = 4  # ~715 verts per hand -> fast & detailed on A100
-    hands = {}
-    for side in ("left", "right"):
-        if f"{side}_vertices" not in hand_raw:
-            continue
-        verts_full = hand_raw[f"{side}_vertices"][:T].astype(np.float32)
-        joints_full = hand_raw[f"{side}_joints"][:T].astype(np.float32)
-        valid_np = hand_raw[f"{side}_valid"][:T].astype(bool)
-        faces_np = hand_raw[f"{side}_faces"].astype(np.int32)
-        sub_ids = np.arange(0, verts_full.shape[1], sub_step)
-        nrms_sub = compute_hand_normals_batch(verts_full, faces_np, valid_np, sub_ids)
-        wrist = joints_full[:, 0, :].copy()  # (T, 3)
-        hands[side] = {
-            "verts_full": verts_full,
-            "joints_full": joints_full,
-            "valid_np": valid_np,
-            "verts_sub": torch.tensor(verts_full[:, sub_ids], device=device),
-            "nrms_sub": torch.tensor(nrms_sub, device=device),
-            "wrist": torch.tensor(wrist, device=device),
-            "valid": torch.tensor(valid_np, device=device),
-            "verts_sub_np": verts_full[:, sub_ids],
-        }
+    hand_sha = hand_digest(args.hand_npz)
+    hands = load_fixed_hands(args.hand_npz, T, device)
 
     # Load all objects
     objs = []
     for name, in_j, out_j in zip(args.obj, args.in_json, args.out_json):
         with open(in_j) as f:
             lay = json.load(f)
+        check_hand_input(lay, args.hand_npz)
         mesh_path = os.path.join(wdir, "ref_obj_masks_000000", name, f"{name}.obj")
         mesh = trimesh.load(mesh_path, force="mesh", process=False)
         if isinstance(mesh, trimesh.Scene):
             mesh = mesh.dump(concatenate=True)
-        rng = np.random.get_state()
-        np.random.seed(42)
-        pts_np, _ = trimesh.sample.sample_surface(mesh, 768)
+        pts_np, _ = trimesh.sample.sample_surface(mesh, 768, seed=42)
         pts_np = pts_np.astype(np.float32)
-        np.random.set_state(rng)
 
         masks = []
         for t in range(T):
             mp = os.path.join(wdir, "video_segmentation", "masks", f"frame_{t:06d}_masks", f"{name}.png")
             masks.append((np.array(Image.open(mp).convert("L")) > 128) if os.path.exists(mp) else np.zeros((H, W), dtype=bool))
 
+        if sorted(int(o["frame_idx"]) for o in lay["objects"]) != list(range(T)):
+            raise ValueError(f"{name}: expected one Route 3 pose for every RGB frame")
         s0 = float(lay.get("translation_scale_optimization", {}).get("mesh_scale", 1.0))
         R_init = np.repeat(np.eye(3, dtype=np.float32)[None], T, axis=0)
         t_init = np.zeros((T, 3), dtype=np.float32)
@@ -230,14 +272,20 @@ def main():
         is_static = (med_m < 4.5) and (span_m < 0.09)
 
         contacts = {}
-        occ_f, occ_b = {}, {}
+        order = {}
         for side, hd in hands.items():
             cf, fi_l, bi_l = detect_contact_and_occlusion_2d(
                 hd["verts_sub_np"], hd["valid_np"], masks, K_np, R_init, t_init, s0, pts_np, T
             )
-            contacts[side] = torch.tensor(cf, device=device)
-            occ_f[side] = [torch.tensor(a, device=device, dtype=torch.long) for a in fi_l]
-            occ_b[side] = [torch.tensor(a, device=device, dtype=torch.long) for a in bi_l]
+            frames_in_contact = np.flatnonzero(cf)
+            contacts[side] = torch.as_tensor(frames_in_contact, device=device)
+            nv = hd["verts_sub"].shape[1]
+            n_terms = sum(bool(len(ids[i])) for ids in (fi_l, bi_l) for i in frames_in_contact)
+            order[side] = (
+                order_weights(fi_l, frames_in_contact, nv, device),
+                order_weights(bi_l, frames_in_contact, nv, device),
+                max(1, n_terms),
+            )
 
         R0_t = torch.tensor(R_init, device=device)
         t0_t = torch.tensor(t_init, device=device)
@@ -252,15 +300,14 @@ def main():
             "name": name, "in_layout": lay, "out_json": out_j,
             "s0": s0, "R0": R0_t, "t0": t0_t, "pts": pts_t,
             "anchor_pts": anchor_pts, "uv0_px": uv0_px, "is_static": is_static,
-            "contacts": contacts, "occ_f": occ_f, "occ_b": occ_b,
+            "contacts": contacts, "order": order,
         })
-        c_str = " ".join(f"{s}={int(contacts[s].sum())}" for s in contacts)
-        print(f"[Route4-Joint INIT {name}] T={T} s0={s0:.4f} static={is_static} contacts({c_str})", flush=True)
+        c_str = " ".join(f"{s}={contacts[s].numel()}" for s in contacts)
+        print(f"[Route4-Object INIT {name}] T={T} s0={s0:.4f} static={is_static} contacts({c_str})", flush=True)
 
-    # Optimization parameters
-    # 1. Per-object: global log_s (single scalar -> TSF=0%), per-frame d_ray, d_lat, d_rot
+    # Only object parameters are trainable: one scale per track and one pose per frame.
     obj_params = []
-    for ob in objs:
+    for _ in objs:
         obj_params.append({
             "log_s": torch.zeros((), device=device, requires_grad=True),
             "d_ray": torch.zeros((T,), device=device, requires_grad=True),
@@ -268,63 +315,7 @@ def main():
             "d_rot": torch.zeros((T, 3), device=device, requires_grad=True),
         })
 
-    # 2. Per-hand: global ray bias h_ray_g + per-frame smooth ray residual h_ray_t + small lateral h_lat_t
-    max_hr = 0.0 if args.no_hand_shift else abs(float(args.max_hand_ray))
-    hand_params = {}
-    for side in hands:
-        # Multi-start screening for global hand ray shift (EgoMatrix: hand depth bias is typically -15%..+5%)
-        best_hg = 0.0
-        best_val = 1e9
-        cands = [0.0] if args.no_hand_shift else [c for c in (-0.16, -0.12, -0.08, -0.04, 0.0, 0.04) if abs(c) <= max_hr + 1e-6]
-        if 0.0 not in cands:
-            cands.append(0.0)
-        with torch.no_grad():
-            for hg in cands:
-                lam_h = np.exp(hg)
-                shift = (lam_h - 1.0) * hands[side]["wrist"]  # (T, 3)
-                vh = hands[side]["verts_sub"] + shift[:, None, :]
-                sc = 0.0
-                cnt = 0
-                for ob in objs:
-                    cm = ob["contacts"][side]
-                    if not cm.any():
-                        continue
-                    p_obj = (ob["pts"].unsqueeze(0) * ob["s0"]) @ ob["R0"].transpose(1, 2) + ob["t0"][:, None, :]
-                    dmat = torch.cdist(vh[cm], p_obj[cm])  # (Tc, Vh, Mo)
-                    d_h2o = dmat.min(dim=-1).values
-                    closest12 = torch.topk(d_h2o, k=12, dim=-1, largest=False).values
-                    sc += float(closest12.mean().item())
-                    # Also check penetration inside hand
-                    d_o2h, idx = dmat.min(dim=-2)  # (Tc, Mo)
-                    vh_c = vh[cm]
-                    nh_c = hands[side]["nrms_sub"][cm]
-                    b_idx = torch.arange(vh_c.shape[0], device=device)[:, None].expand_as(idx)
-                    near_v = vh_c[b_idx, idx]
-                    near_n = nh_c[b_idx, idx]
-                    dot = ((p_obj[cm] - near_v) * near_n).sum(dim=-1)
-                    inside = (dot < 0.0) & (d_o2h < 0.020)
-                    pen = torch.where(inside, d_o2h, torch.zeros_like(d_o2h))
-                    sc += 2.0 * float(pen.max(dim=-1).values.mean().item())
-                    cnt += 1
-                if cnt > 0:
-                    sc = sc / cnt + 0.05 * abs(hg)
-                    if sc < best_val:
-                        best_val = sc
-                        best_hg = hg
-        print(f"[Route4-Joint HAND-INIT {side}] multi-start global ray log_lam={best_hg:+.3f} (x{np.exp(best_hg):.3f})", flush=True)
-        hand_params[side] = {
-            "h_ray_g": torch.tensor(best_hg, device=device, requires_grad=not args.no_hand_shift),
-            "h_ray_t": torch.zeros((T,), device=device, requires_grad=not args.no_hand_shift),
-            "h_lat": torch.zeros((T, 3), device=device, requires_grad=not args.no_hand_shift),
-        }
-
-    all_vars = []
-    for p in obj_params:
-        all_vars.extend(p.values())
-    if not args.no_hand_shift:
-        for p in hand_params.values():
-            all_vars.extend(p.values())
-
+    all_vars = [param for obj in obj_params for param in obj.values()]
     opt = torch.optim.Adam(all_vars, lr=0.010)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.iters, eta_min=0.001)
 
@@ -332,26 +323,7 @@ def main():
         opt.zero_grad()
         total = torch.tensor(0.0, device=device)
 
-        # Compute current hand meshes (pure ray-aligned rigid translation -> preserves 100% finger pose!)
-        cur_hands = {}
-        for side, hd in hands.items():
-            hp = hand_params[side]
-            log_lam_h = (hp["h_ray_g"] + hp["h_ray_t"]).clamp(-max_hr, min(0.15, max_hr))
-            lam_h = torch.exp(log_lam_h).unsqueeze(-1)
-            shift = (lam_h - 1.0) * hd["wrist"] + hp["h_lat"]  # (T, 3)
-            vh = hd["verts_sub"] + shift[:, None, :]
-            cur_hands[side] = (vh, shift, hp)
-
-            # Hand priors: keep lateral tiny (preserves exact 2D projection!) + smooth hand ray trajectory
-            total = total + 1.5 * (hp["h_lat"] / 0.012).pow(2).mean()
-            total = total + 0.35 * (hp["h_ray_t"] / 0.06).pow(2).mean()
-            total = total + 0.15 * (hp["h_ray_g"] / 0.18).pow(2)
-            if T >= 3:
-                acc_h = shift[2:] - 2.0 * shift[1:-1] + shift[:-2]
-                vel_h = shift[1:] - shift[:-1]
-                total = total + 0.8 * (acc_h / 0.005).pow(2).mean() + 0.15 * (vel_h / 0.015).pow(2).mean()
-
-        # Compute current objects & HOI losses
+        # Only the object transform can respond to the hand constraints.
         for ob, op in zip(objs, obj_params):
             s = ob["s0"] * torch.exp(op["log_s"].clamp(-0.14, 0.14))
             R = rodrigues_batch(op["d_rot"]) @ ob["R0"]
@@ -370,7 +342,7 @@ def main():
             loss_anc_lat = (op["d_lat"] / 0.015).pow(2).mean()
             loss_anc_rot = (op["d_rot"] / 0.10).pow(2).mean()
 
-            # 3. Object temporal smoothness (crushes FoundationPose translation & rotation jitter!)
+            # 3. Temporal smoothness of the object trajectory
             if T >= 3:
                 acc = t_pos[2:] - 2.0 * t_pos[1:-1] + t_pos[:-2]
                 vel = t_pos[1:] - t_pos[:-1]
@@ -386,57 +358,50 @@ def main():
             w_acc = 1.80 if ob["is_static"] else 0.85
             w_rsm = 0.60 if ob["is_static"] else 0.22
 
-            # 4. HOI Contact Attraction (unsigned, normal-free!) + Hand-Normal Penetration Repulsion + Occlusion Ordering
+            # 4. Contact attraction, hand-normal repulsion and occlusion ordering
             p_obj = (ob["pts"].unsqueeze(0) * s) @ R.transpose(1, 2) + t_pos[:, None, :]  # (T, Mo, 3)
             loss_c = torch.tensor(0.0, device=device)
             loss_p = torch.tensor(0.0, device=device)
             loss_ord = torch.tensor(0.0, device=device)
 
             for side, hd in hands.items():
-                if not hd["valid"].any():
-                    continue
-                vh, _, _ = cur_hands[side]
                 cm = ob["contacts"][side]
-
-                # Only compute dense cdist on frames where hand is valid & either contact or within 15cm
-                active = cm if cm.any() else hd["valid"]
-                if not active.any():
+                if cm.numel() == 0:
                     continue
-                vh_a = vh[active]
-                nh_a = hd["nrms_sub"][active]
-                po_a = p_obj[active]
-                dmat = torch.cdist(vh_a, po_a)  # (Ta, Vh, Mo)
-
-                # (a) Hand-Normal Penetration Repulsion (immune to flipped SAM3D object normals!)
-                d_o2h, idx = dmat.min(dim=-2)  # (Ta, Mo)
-                b_idx = torch.arange(vh_a.shape[0], device=device)[:, None].expand_as(idx)
+                vh = hd["verts_sub"]
+                vh_a = vh[cm]
+                nh_a = hd["nrms_sub"][cm]
+                po_a = p_obj[cm]
+                # Neighbour identities are discrete. Gather the selected points
+                # before differentiating to avoid storing a T x V x M graph.
+                with torch.no_grad():
+                    distances = torch.cdist(vh_a, po_a)
+                    idx = distances.argmin(dim=1)
+                    obj_idx = distances.argmin(dim=2)
+                    del distances
+                b_idx = torch.arange(len(cm), device=device)[:, None]
                 near_v = vh_a[b_idx, idx]
                 near_n = nh_a[b_idx, idx]
+                d_o2h = torch.linalg.vector_norm(po_a - near_v, dim=-1)
                 dot = ((po_a - near_v) * near_n).sum(dim=-1)
                 inside = (dot < 0.0) & (d_o2h < 0.020)
                 pen_d = torch.where(inside, torch.relu(d_o2h - 0.002), torch.zeros_like(d_o2h))
                 pen_top = torch.topk(pen_d, k=min(24, pen_d.shape[1]), dim=-1).values
                 loss_p = loss_p + (pen_top / 0.008).pow(2).mean()
 
-                # (b) OmniHOI Unsigned Contact Attraction on active contact frames
-                if cm.any():
-                    d_h2o = dmat.min(dim=-1).values  # (Tc, Vh)
-                    closest12 = torch.topk(d_h2o, k=min(12, d_h2o.shape[1]), dim=-1, largest=False).values
-                    sigma_c = 0.015
-                    e_c = sigma_c * torch.log1p(torch.relu(closest12 - 0.003) / sigma_c)
-                    loss_c = loss_c + (e_c / 0.010).mean()
+                # Unsigned contact attraction on candidate frames
+                d_h2o = torch.linalg.vector_norm(vh_a - po_a[b_idx, obj_idx], dim=-1)
+                closest12 = torch.topk(d_h2o, k=min(12, d_h2o.shape[1]), dim=-1, largest=False).values
+                sigma_c = 0.015
+                e_c = sigma_c * torch.log1p(torch.relu(closest12 - 0.003) / sigma_c)
+                loss_c = loss_c + (e_c / 0.010).mean()
 
-                    # (c) OmniHOI Occlusion-Aware Depth Ordering
-                    ord_terms = []
-                    for ti in torch.where(cm)[0].tolist():
-                        fi_idx = ob["occ_f"][side][ti]
-                        bi_idx = ob["occ_b"][side][ti]
-                        if len(fi_idx) > 0:
-                            ord_terms.append(torch.sigmoid((vh[ti, fi_idx, 2] - t_pos[ti, 2]) / 0.015).mean())
-                        if len(bi_idx) > 0:
-                            ord_terms.append(torch.sigmoid((t_pos[ti, 2] - vh[ti, bi_idx, 2]) / 0.015).mean())
-                    if ord_terms:
-                        loss_ord = loss_ord + torch.stack(ord_terms).mean()
+                # Approximate depth order using the object origin.
+                front, behind, count = ob["order"][side]
+                z_delta = (vh_a[..., 2] - t_pos[cm, 2, None]) / 0.015
+                loss_ord = loss_ord + (
+                    front * torch.sigmoid(z_delta) + behind * torch.sigmoid(-z_delta)
+                ).sum() / count
 
             total = total + (
                 2.5 * loss_2d
@@ -452,6 +417,8 @@ def main():
                 + 0.8 * loss_anc_rot
             )
 
+        if not torch.isfinite(total):
+            raise FloatingPointError(f"Non-finite object loss at iteration {it}")
         total.backward()
         opt.step()
         sched.step()
@@ -464,13 +431,14 @@ def main():
             lam_o = torch.exp(op["d_ray"].clamp(-0.14, 0.14)).unsqueeze(-1)
             t_final = (lam_o * ob["t0"] + op["d_lat"]).cpu().numpy()
 
-            out_lay = json.loads(json.dumps(ob["in_layout"]))
-            out_lay["translation_scale_optimization"] = {
+            out_lay = ob["in_layout"]
+            out_lay.setdefault("translation_scale_optimization", {}).update({
                 "mesh_scale": s_final,
-                "method": "route4_joint_hoi_contact_opt",
+                "method": "route4_object_only",
+                "fixed_hand_sha256": hand_sha,
                 "s_mult": s_final / max(ob["s0"], 1e-8),
                 "is_static": ob["is_static"],
-            }
+            })
             for o in out_lay["objects"]:
                 fi = int(o["frame_idx"])
                 if 0 <= fi < T:
@@ -480,27 +448,12 @@ def main():
                     o["local_to_scene"]["scale"] = [s_final, s_final, s_final]
             os.makedirs(os.path.dirname(os.path.abspath(ob["out_json"])), exist_ok=True)
             with open(ob["out_json"], "w") as f:
-                json.dump(out_lay, f, indent=2)
-            print(f"[Route4-Joint OBJ DONE {ob['name']}] s={ob['s0']:.4f}->{s_final:.4f} (x{s_final/ob['s0']:.3f}) -> {ob['out_json']}", flush=True)
+                json.dump(out_lay, f, indent=2, allow_nan=False)
+            print(f"[Route4-Object OBJ DONE {ob['name']}] s={ob['s0']:.4f}->{s_final:.4f} (x{s_final/ob['s0']:.3f}) -> {ob['out_json']}", flush=True)
 
-        # Save ray-refined hands (exact rigid translation per frame -> preserves local MANO/SOMA articulation!)
-        out_hand = dict(hand_raw)
-        for side, hd in hands.items():
-            hp = hand_params[side]
-            log_lam_h = (hp["h_ray_g"] + hp["h_ray_t"]).clamp(-max_hr, min(0.15, max_hr))
-            lam_h = torch.exp(log_lam_h).unsqueeze(-1)
-            shift_np = ((lam_h - 1.0) * hd["wrist"] + hp["h_lat"]).cpu().numpy()  # (T, 3)
-            v_new = hd["verts_full"].copy()
-            j_new = hd["joints_full"].copy()
-            v_new[hd["valid_np"]] += shift_np[hd["valid_np"], None, :]
-            j_new[hd["valid_np"]] += shift_np[hd["valid_np"], None, :]
-            out_hand[f"{side}_vertices"] = v_new
-            out_hand[f"{side}_joints"] = j_new
-            dz_mm = float(shift_np[hd["valid_np"], 2].mean() * 1000.0) if hd["valid_np"].any() else 0.0
-            print(f"[Route4-Joint HAND DONE {side}] mean ray dZ={dz_mm:+.1f}mm", flush=True)
-        os.makedirs(os.path.dirname(os.path.abspath(args.out_hand_npz)), exist_ok=True)
-        np.savez_compressed(args.out_hand_npz, **out_hand)
-        print(f"[Route4-Joint SAVED HANDS] {args.out_hand_npz}", flush=True)
+    if args.out_hand_npz:
+        Path(args.out_hand_npz).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(args.hand_npz, args.out_hand_npz)
 
 
 if __name__ == "__main__":

@@ -45,13 +45,6 @@ class TestObjectHOI(unittest.TestCase):
         self.assertIn("--intrinsics_json", src)
         self.assertIn("K_use", src)
 
-    def test_route4_joint_opt_present_and_configurable(self):
-        src = (OBJ_DIR / "run_hoi_joint_opt.py").read_text(encoding="utf-8")
-        self.assertIn("--intrinsics_json", src)
-        self.assertIn("--max_hand_ray", src)
-        self.assertIn("--no_hand_shift", src)
-        self.assertIn("--out_hand_npz", src)
-
     def test_render_hoi_present_and_general(self):
         src = (OBJ_DIR / "render_hoi.py").read_text(encoding="utf-8")
         self.assertIn("--intrinsics_json", src)
