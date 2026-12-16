@@ -129,6 +129,8 @@ EgoHand's built-in tracker starts tracks at `0.15` confidence and interpolates a
 <!-- paired-166 -->
 The [paired depth experiment](object_hoi/README.md#paired-taco-depth-experiment) compares 166 videos with complete object tracks. With the same ViPE intrinsics and fixed EgoHandWorld hands, changing from MoGe v1 to MoGe-2 with right-hand scale calibration changed mean Route 4 camera-space Chamfer distance from 224.51 to 161.81 mm. This sample includes 15 model-selection videos.
 
+[Hand-guided instance recovery](object_hoi/README.md#hand-guided-instance-recovery) is an optional step after Route 4. It uses three SAM 3 frames and calibrated depth to reposition objects that remain far from both hands. On the same 166 TACO videos, mean Cam-CD fell from 161.81 to 102.22 mm. The method changed 40 of 332 tracks. Estimated penetration increased from 4.28 to 4.89 mm. This sample informed the recovery rule.
+
 See the [object workflow and evaluation notes](object_hoi/README.md). The earlier joint optimizer moved hand vertices and joints. Its reported scores and the archived joint GIF apply only to that experiment.
 
 ---

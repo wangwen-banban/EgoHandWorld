@@ -71,6 +71,10 @@ object_hoi/
 ├── egohand_to_hawor_npz.py     # Converts EgoHandWorld hand outputs into unified hand schema
 ├── fixed_hands.py              # Hand NPZ identity checks
 ├── moge2_depth.py              # Optional ViPE MoGe-2 inference and hand calibration
+├── sam3_candidates.py          # Per-video SAM 3 image proposals
+├── recover_object.py           # Optional hand-guided instance recovery
+├── depth_raster.py             # CPU object Z buffer
+├── taco166_prompts.json        # Text prompts used for instance recovery
 ├── taco166.json                # Video IDs and object keys for the paired comparison
 ├── run_foundationpose.py       # Route 3 tracking with ViPE intrinsics and EgoHand
 ├── run_hoi_joint_opt.py        # Route 4: object-only contact, occlusion-order and temporal refinement
@@ -201,6 +205,77 @@ Most of the Cam-CD improvement appeared at the depth replacement stage. Refining
 Changes in percentage metrics are in percentage points. All differences use unrounded values. Smooth trajectories may still be inaccurate. Distance-based contact and nearest-hand normal tests are proxies for physical interaction. We verified the same hand NPZ and ground-truth contact frames across all five methods. Scores vary with reconstruction inputs and GPU kernels.
 
 Use the [evaluation command](#2-how-to-compare-on-taco) with `--manifest object_hoi/taco166.json` and one subdirectory per video ID under the work root. Provide matching masks, camera, hand and mesh inputs. The manifest contains public sequence identifiers and annotation keys only. Check that 332 object rows are present and match on video ID, object name, frame count, hand digest and ground-truth contact digest before reporting the aggregate.
+
+## Hand-guided instance recovery
+
+This optional step follows [object-only Route 4](#1-fixed-hands-two-object-stages). It targets clips in which the tracker followed a different instance of the requested object. It keeps both hands, the camera, mesh, scale and rotations fixed. The only allowed change is a constant translation in camera coordinates over the whole track. Keep the input layout for comparison.
+
+### Running recovery
+
+Start with the same `WORK`, `HANDS`, `K`, MoGe-2 raw export and `moge2_r4.json` from the [MoGe-2 workflow](#moge-2-with-fixed-hand-scale-calibration). Use a separate output path for each run. The code reads the original decoded RGB frames and right-hand masks. It never needs ground-truth poses, masks or contact labels.
+
+1. In the [SAM 3](https://github.com/facebookresearch/sam3) CUDA environment, generate a cache for one video. Use one `--obj` and `--prompt` pair per object. The example assumes a video containing a bowl and a plate. Use the same maximum image side as the MoGe-2 export (default 960).
+
+```bash
+python object_hoi/sam3_candidates.py --work_dir "$WORK" \
+  --obj bowl --prompt bowl --obj plate --prompt plate \
+  --checkpoint "$SAM3_CHECKPOINT" --output "$WORK/candidates.npz"
+```
+
+For a video in [the paired manifest](taco166.json), replace all object/prompt pairs with `--taco_id "$VIDEO_ID"` to load its [recorded text prompts](taco166_prompts.json). These include synonyms used by the original pipeline. The cache contains confidence scores and packed binary masks on the tracking grid. Its metadata binds it to the number of RGB frames and the exact three sampled PNGs.
+
+2. In the FoundationPose environment, run the following once per object. Set `DAID_SCRIPTS` as above. The existing depth calibration uses `optimize_translation_scale.raycast_first_hits` and needs a working trimesh ray backend (the tested environment has `rtree`). Recovery uses NumPy, OpenCV, Pillow, SciPy and a trimesh version that supports seeded sampling. The included CPU depth renderer requires no build step.
+
+```bash
+python object_hoi/recover_object.py --work_dir "$WORK" --obj "$OBJ" \
+  --hand_npz "$HANDS" --intrinsics_txt "$K" \
+  --in_json "$WORK/tracking_$OBJ/moge2_r4.json" \
+  --moge2_dir "$WORK/moge2" --candidates "$WORK/candidates.npz" \
+  --out_json "$WORK/tracking_$OBJ/moge2_recovered.json"
+```
+
+Use the original hand archive for rendering and evaluation. The result records `translation_scale_optimization.instance_recovery`, including the input layout hash, lower-quartile gap in metres, accepted frame indices, shift in metres and status. A rejected correction leaves all object poses intact. Missing or inconsistent inputs, a changed hand archive, an already processed track and an existing destination raise errors.
+
+### How the correction works
+
+* **Detect a distant track.** Estimate the closest hand-to-object surface gap at up to 32 valid frames per hand. For each hand require at least 20 valid frames and 40% coverage. Consider recovery only when the smaller hand-specific 25th percentile exceeds 100 mm. A preliminary hand-directed displacement also has to pass a near-plane check.
+* **Select the active instance.** At frames 0, floor(T/3) and floor(2T/3), keep SAM 3 candidates with confidence above 0.10 and at least 20 tracking pixels. Score each as `log(p) - min(8, 4d)`. Here d is the smaller distance across visible hands, using the second percentile of projected vertex-to-mask distances divided by the projected width of an 80 mm palm (clipped to 28–200 pixels). No left/right object-role labels are used.
+* **Validate in 3D.** Reuse the original ViPE intrinsics and right-hand calibration. Back-project the selected mask and the rendered object surface. Each needs 20 valid samples. The second percentile of observed surface distances to fixed hand vertices must be at most 120 mm.
+* **Apply one offset.** Take the coordinate-wise median observed point minus the median rendered point for each accepted frame. Combine offsets by coordinate-wise median and cap the vector norm at 750 mm. Skip the change without supporting frames or if the shifted mesh's bounding sphere could approach within 50 mm of the camera plane. This preserves the original temporal differences. It cannot repair the wrong mesh, articulation, rotation or a time-varying drift.
+
+### Matched TACO results
+
+All methods below use the same 166 videos, 332 object tracks and 25,888 frames. Average both objects within each video, then weight videos equally. The DAID baseline uses only its translation postprocessor. The older full Do As I Do comparison was limited to three objects. Of 255 videos originally attempted, 89 failed upstream. These are exploratory results on a subset spanning multiple splits, including training clips. We used the same videos to diagnose failures and develop this rule, so the study does not establish generalization to new scenes.
+
+| Videos | n | Old R3 | R3 + DAID post | Old R4 | MoGe-2 R4 | Hand-guided recovery | Δ vs MoGe-2 R4 | Improved / tied / worse |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| All | 166 | 227.04 | 221.82 | 224.51 | 161.81 | 102.22 | −59.59 | 36 / 130 / 0 |
+| Primary | 106 | 246.82 | 241.67 | 244.53 | 179.33 | 114.15 | −65.18 | 26 / 80 / 0 |
+| Reserve | 60 | 192.10 | 186.74 | 189.13 | 130.85 | 81.14 | −49.72 | 10 / 50 / 0 |
+
+Cam-CD is mean bidirectional nearest-surface distance in camera coordinates (mm, lower is better). It decreased by 36.8% across the full sample. A 5,000-resample paired video bootstrap gave a 95% interval of [−78.65, −41.42] mm for the change. All differences use unrounded values. The original rule flagged 45 tracks and corrected 40. The median shift among corrected tracks was 710 mm, with 13 reaching the 750 mm cap. The full-sample median Cam-CD fell from 70.26 to 53.97 mm.
+
+| Ranking control, n = 166 | Cam-CD (mm ↓) | Δ vs MoGe-2 R4 (mm) | Changed tracks |
+| --- | ---: | ---: | ---: |
+| MoGe-2 R4 | 161.81 | 0.00 | 0 |
+| Highest candidate confidence | 137.71 | −24.09 | 18 |
+| Confidence and proximity to image center | 119.70 | −42.11 | 30 |
+| Confidence and proximity to hands | 102.22 | −59.59 | 40 |
+
+The three recovery rows share the distance trigger and 3D checks. The center control uses candidate-mask centroid distance to image center divided by 80 pixels in place of d. In the 45 flagged tracks, excluding the three selection frames per clip left 6,736 object-frames. Cam-CD on those frames fell from 627.95 to 188.25 mm (mean per track, then across tracks). Selection and tracking still used information from the same videos.
+
+| Paired metrics, n = 166 | MoGe-2 R4 | Recovery | Change |
+| --- | ---: | ---: | ---: |
+| Absolute center Z error (mm ↓) | 133.38 | 101.07 | −32.30 |
+| F-score at 20 mm (% ↑) | 25.65 | 26.92 | +1.26 pp |
+| Wrist-relative CD (mm ↓) | 130.64 | 76.65 | −53.99 |
+| Contact F1 at 15 mm (% ↑) | 76.95 | 84.35 | +7.40 pp |
+| Penetration proxy (mm ↓) | 4.28 | 4.89 | +0.61 |
+| Translation second difference (mm/frame²) | 2.94 | 2.94 | 0.00 |
+
+Here pp denotes percentage points. All 40 corrected tracks had higher estimated penetration. Their previous positions had almost no contact, which also suppressed the penetration proxy. The nearest-hand-normal test is sensitive to local geometry. Inspect the original video before accepting a correction, especially when the object is intentionally away from both hands.
+
+The release check regenerated calibrated depths for flagged tracks and replayed the public recovery command with the original SAM 3 proposals. All 51,776 object-frame translations matched the scored trajectories. New SAM 3 runs can vary with model weights, numeric precision and software versions. Only code and text manifests are included. To run CPU tests from the repository root, use `python -m unittest discover -s tests -v`.
 
 ## 5. Acknowledgements
 
