@@ -70,22 +70,35 @@ def load_raw_scale_from_sam3d(ref_layout_json: str, obj: str) -> float:
     raise ValueError(f"{obj}.obj not found in {ref_layout_json}")
 
 
-def compute_hand_pointmap_k(pms, K0, hand_data, hand_side, mask_dir, H_full, W_full):
+def compute_hand_pointmap_k(pms, K0, hand_data, hand_side, mask_dir, H_full, W_full,
+                            *, require_valid=False):
     T = len(pms)
+    vertices = hand_data[f"{hand_side}_vertices"]
+    valid = hand_data.get(f"{hand_side}_valid")
+    if valid is None:
+        if require_valid:
+            raise ValueError(f"Missing EgoHandWorld {hand_side}_valid in the hand archive")
+        # Older HaWoR exports have no validity flags.
+        valid = np.ones(T, dtype=bool)
+    if len(vertices) != T or valid.shape != (T,):
+        raise ValueError(f"{hand_side} hand vertices, validity and pointmaps must align")
     h_faces = hand_data[f"{hand_side}_faces"]
     rng = np.random.default_rng(42)
     ks = np.full(T, np.nan, dtype=np.float32)
     fx, fy, cx, cy = float(K0[0, 0]), float(K0[1, 1]), float(K0[0, 2]), float(K0[1, 2])
     for t in range(T):
+        # A retained mask from an earlier run cannot override the fixed hand archive.
+        if not valid[t]:
+            continue
         mp = f"{mask_dir}/frame_{t:06d}_masks/{hand_side}_hand_0.png"
         if not os.path.exists(mp):
             continue
         hm = np.array(Image.open(mp).convert("L")) > 128
         if hm.sum() < 20:
             continue
-        hi = min(t, len(hand_data[f"{hand_side}_vertices"]) - 1)
-        hv = hand_data[f"{hand_side}_vertices"][hi]
-        hits, hu, hv_px = raycast_first_hits(hv, h_faces, hm, fx, fy, cx, cy, max_rays=300, rng=rng)
+        hits, hu, hv_px = raycast_first_hits(
+            vertices[t], h_faces, hm, fx, fy, cx, cy, max_rays=300, rng=rng,
+        )
         if len(hits) >= 10:
             z_real = float(hits[:, 2].mean())
             z_pm = float(pms[t][hv_px, hu, 2].mean())
@@ -217,7 +230,10 @@ def main():
         else:
             # Direct hand-anchored scaling from frame-0 SAM 3D mesh without running Fast-SAM3D
             s_raw = load_raw_scale_from_sam3d(f"{wdir}/ref_obj_masks_000000/layout.json", obj)
-            k_pm_t, k0_hand = compute_hand_pointmap_k(pms, K_use, hand_data, args.anchor_hand, f"{wdir}/video_segmentation/masks", H_full, W_full)
+            k_pm_t, k0_hand = compute_hand_pointmap_k(
+                pms, K_use, hand_data, args.anchor_hand, f"{wdir}/video_segmentation/masks",
+                H_full, W_full, require_valid=args.hand_source == "egohand",
+            )
             s0 = s_raw * k0_hand
             init_poses = None
             if args.init_mode == "seeded":
