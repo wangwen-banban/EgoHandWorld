@@ -10,8 +10,13 @@ import trimesh
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation as Rot
 
-TACO_BASE = "/data/wenwang/HandReconstruction/data/TACO_subset"
-MANO_DIR = "/data/wenwang/mano_models"
+if __package__:
+    from .fixed_hands import check_hand_input
+else:
+    from fixed_hands import check_hand_input
+
+TACO_BASE = os.environ.get("TACO_BASE", "data/TACO_subset")
+MANO_DIR = os.environ.get("MANO_DIR", "mano_models")
 MANO16_TO_16 = [0, 13, 14, 15, 1, 2, 3, 4, 5, 6, 10, 11, 12, 7, 8, 9]
 MANO_TIPS_VID = [744, 320, 443, 554, 671]
 
@@ -194,13 +199,11 @@ def eval_object(seq: str, gt_obj_name: str, pred_mesh_path: str, pred_layout_jso
     opt_scale = opt_info.get("mesh_scale", None)
 
     # Sample deterministic surface points + normals
-    rng_state = np.random.get_state()
-    np.random.seed(42)
-    pts_gt, fidx_gt = trimesh.sample.sample_surface(gt_mesh, 4096)
+    check_hand_input(layout, hand_npz_path)
+    pts_gt, fidx_gt = trimesh.sample.sample_surface(gt_mesh, 4096, seed=42)
     norms_gt = gt_mesh.face_normals[fidx_gt]
-    pts_pred_raw, fidx_pred = trimesh.sample.sample_surface(pred_mesh, 4096)
+    pts_pred_raw, fidx_pred = trimesh.sample.sample_surface(pred_mesh, 4096, seed=43)
     norms_pred = pred_mesh.face_normals[fidx_pred]
-    np.random.set_state(rng_state)
 
     # Collect frame poses from layout
     frames_pred = {}

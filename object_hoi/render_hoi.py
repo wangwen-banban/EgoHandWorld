@@ -1,4 +1,5 @@
-"""Render side-by-side Original RGB vs. 3D Hand + Object (Route 3 + K_vipe + EgoHand) overlay video."""
+"""Render RGB alongside the fixed hand meshes and tracked objects."""
+
 import argparse
 import glob
 import json
@@ -29,6 +30,12 @@ from pytorch3d.renderer import (
     TexturesVertex,
 )
 from pytorch3d.structures import Meshes, join_meshes_as_scene
+
+
+if __package__:
+    from .fixed_hands import check_hand_input
+else:
+    from fixed_hands import check_hand_input
 
 
 def load_K(work_dir: str, intrinsics_json: str = "", intrinsics_txt: str = "") -> np.ndarray:
@@ -75,9 +82,10 @@ def load_trimesh_textured(path: str, device: torch.device, color_rgb=(0.25, 0.78
     return v, f, tex
 
 
-def load_layout_Rt(json_path: str, T: int):
+def load_layout_Rt(json_path: str, T: int, hand_path: str = ""):
     with open(json_path) as f:
         lay = json.load(f)
+    check_hand_input(lay, hand_path)
     s = float(lay.get("translation_scale_optimization", {}).get("mesh_scale", 1.0))
     Rs = np.repeat(np.eye(3, dtype=np.float32)[None], T, axis=0)
     ts = np.zeros((T, 3), dtype=np.float32)
@@ -113,7 +121,13 @@ def render_overlay(bg_rgb: np.ndarray, meshes_list, K: np.ndarray, device: torch
     )
     raster = MeshRasterizer(
         cameras=cams,
-        raster_settings=RasterizationSettings(image_size=(H, W), blur_radius=0.0, faces_per_pixel=1),
+        # Dense reconstructed meshes can concentrate most faces in one bin.
+        # Allocate enough slots to avoid silently dropping projected geometry.
+        raster_settings=RasterizationSettings(
+            image_size=(H, W), blur_radius=0.0, faces_per_pixel=1,
+            bin_size=32 if max(H, W) <= 1024 else 64,
+            max_faces_per_bin=scene.faces_packed().shape[0],
+        ),
     )
     lights = PointLights(
         device=device,
@@ -170,10 +184,13 @@ def main():
     for i, (name, ljson) in enumerate(zip(args.obj, args.layout_json)):
         mesh_path = os.path.join(args.work_dir, "ref_obj_masks_000000", name, f"{name}.obj")
         v, f, tex = load_trimesh_textured(mesh_path, device, color_rgb=palette[i % len(palette)])
-        s, Rs, ts, valid = load_layout_Rt(ljson, T)
+        s, Rs, ts, valid = load_layout_Rt(ljson, T, args.hand_npz)
         objs.append((v, f, tex, s, Rs, ts, valid))
 
-    hand = np.load(args.hand_npz) if (args.hand_npz and os.path.exists(args.hand_npz)) else None
+    hand = None
+    if args.hand_npz:
+        with np.load(args.hand_npz) as archive:
+            hand = dict(archive)
     hand_faces = {}
     if hand is not None:
         for side in ("left", "right"):
@@ -205,7 +222,7 @@ def main():
         scale = min(1.0, float(args.max_width) / W)
         pw, ph = int(round(W * scale)) // 2 * 2, int(round(H * scale)) // 2 * 2
         left_p = put_label(cv2.resize(rgb, (pw, ph)), f"Original RGB (f={t})")
-        right_p = put_label(cv2.resize(ov, (pw, ph)), "EgoHandWorld + 3D Object (Route 3 + K_vipe)", (120, 255, 160))
+        right_p = put_label(cv2.resize(ov, (pw, ph)), "EgoHandWorld + 3D Object", (120, 255, 160))
         panel = np.concatenate([left_p, right_p], axis=1)
         if vw is None:
             vw = cv2.VideoWriter(raw_mp4, cv2.VideoWriter_fourcc(*"mp4v"), args.fps, (panel.shape[1], panel.shape[0]))

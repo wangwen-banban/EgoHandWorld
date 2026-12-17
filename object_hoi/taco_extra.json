@@ -1,0 +1,8 @@
+[
+  ["dust_brush_cup", "dust_brush_cup_20231006_204", "(dust, brush, cup)/20231006_204", [["brush", "tool_171"], ["cup", "target_167"]]],
+  ["stir_spoon_bowl", "stir_spoon_bowl_20231104_196", "(stir, spoon, bowl)/20231104_196", [["spoon", "tool_198"], ["bowl", "target_189"]]],
+  ["empty_cup_bowl", "empty_cup_bowl_20231006_276", "(empty, cup, bowl)/20231006_276", [["cup", "tool_187"], ["bowl", "target_180"]]],
+  ["put_in_spoon_pan", "put_in_spoon_pan_20231006_036", "(put in, spoon, pan)/20231006_036", [["spoon", "tool_170"], ["pan", "target_057"]]],
+  ["smear_eraser_plate", "smear_eraser_plate_20231104_061", "(smear, eraser, plate)/20231104_061", [["eraser", "tool_067"], ["plate", "target_161"]]],
+  ["brush_roller_plate", "brush_roller_plate_20231019_173", "(brush, roller, plate)/20231019_173", [["roller", "tool_164"], ["plate", "target_125"]]]
+]
